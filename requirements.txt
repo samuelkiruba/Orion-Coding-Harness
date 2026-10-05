@@ -1,0 +1,2 @@
+﻿# Orion is an Electron/Node.js application and currently has no Python runtime dependencies.
+# This file is retained for workspace Python tooling; add pinned packages here only if needed.

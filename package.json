@@ -1,0 +1,66 @@
+{
+  "name": "orion-coding-harness",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "A local-first desktop coding harness for Orion.",
+  "author": "Orion",
+  "main": "electron/main.cjs",
+  "scripts": {
+    "dev": "concurrently -k \"npm:server\" \"npm:client\"",
+    "server": "node server/index.js",
+    "client": "vite --host 127.0.0.1",
+    "build": "vite build",
+    "start": "node server/index.js",
+    "desktop:dev": "concurrently -k \"npm:client\" \"npm:electron:dev\"",
+    "electron:dev": "wait-on http://127.0.0.1:5173 && node electron/launch.cjs",
+    "desktop:build": "npm run build && electron-builder --win nsis"
+  },
+  "dependencies": {
+    "cors": "latest",
+    "express": "latest",
+    "highlight.js": "^11.12.0",
+    "react-markdown": "^10.1.0",
+    "rehype-highlight": "^7.0.2",
+    "remark-gfm": "^4.0.1"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "latest",
+    "concurrently": "latest",
+    "electron": "^44.5.1",
+    "electron-builder": "^26.15.3",
+    "lucide-react": "latest",
+    "react": "latest",
+    "react-dom": "latest",
+    "vite": "latest",
+    "wait-on": "^9.5.1"
+  },
+  "build": {
+    "appId": "com.orion.codingharness",
+    "productName": "Orion",
+    "electronDist": "node_modules/electron/dist",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "server/**/*",
+      "electron/main.cjs",
+      "electron/preload.cjs"
+    ],
+    "asar": true,
+    "win": {
+      "target": [
+        "nsis"
+      ],
+      "artifactName": "Orion-Setup-${version}.${ext}",
+      "signAndEditExecutable": false
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true
+    }
+  }
+}
