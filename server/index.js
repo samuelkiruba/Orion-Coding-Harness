@@ -19,14 +19,19 @@ const CONFIG = path.join(HOME, '.orion-coding-harness');
 const SETTINGS = path.join(CONFIG, 'settings.json');
 const SOUL = path.join(CONFIG, 'SOUL.md');
 const CHATS = path.join(CONFIG, 'conversations.json');
+const PROVIDER_TIMEOUT_MS = 180000;
+const MAX_AGENT_ROUNDS = 24;
+const MAX_AGENT_TOOL_CALLS = 72;
+const MAX_AGENT_RUNTIME_MS = 20 * 60 * 1000;
 const defaults = {
-  workspace: ROOT, workspaces: [], activeWorkspaceId: null,
+  workspace: ROOT, workspaces: [], activeWorkspaceId: null, workspacesInitialized: false,
   provider: 'OpenAI', model: 'gpt-4.1', baseUrl: 'https://api.openai.com/v1', apiKey: '',
-  approval: 'ask', soulEnabled: true, theme: 'system', contextWindow: 0, configurations: []
+  approval: 'ask', soulEnabled: true, theme: 'system', contextWindow: 0, maxOutputTokens: 8192, configurations: []
 };
 let cfg = { ...defaults };
 let conversations = [];
 let initialization;
+const pendingApprovals = new Map();
 
 app.use(cors({ origin: ['http://127.0.0.1:5173', 'http://localhost:5173', 'null'] }));
 app.use(express.json({ limit: '12mb' }));
@@ -44,7 +49,7 @@ async function init() {
     fresh = true;
   }
   if (fresh) {
-    const initial = { ...defaults, workspace: ROOT };
+    const initial = { ...defaults, workspace: ROOT, workspacesInitialized: true };
     const id = randomUUID();
     initial.workspaces = [{ id, name: workspaceName(ROOT), path: ROOT }];
     initial.activeWorkspaceId = id;
@@ -54,13 +59,16 @@ async function init() {
     try { cfg = { ...defaults, ...JSON.parse(settingsText.replace(/^\uFEFF/, '')) }; }
     catch { throw Error(`Could not parse ${SETTINGS}; the file was left unchanged. Fix its JSON and restart Orion.`); }
   }
+  if (cfg.approval === 'auto') cfg.approval = 'full';
+  if (!['ask', 'full'].includes(cfg.approval)) cfg.approval = 'ask';
   if (!Array.isArray(cfg.workspaces)) cfg.workspaces = [];
   if (!Array.isArray(cfg.configurations)) cfg.configurations = [];
-  if (cfg.workspaces.length === 0 && cfg.workspace) {
+  if (!cfg.workspacesInitialized && cfg.workspaces.length === 0 && cfg.workspace) {
     const id = randomUUID();
     cfg.workspaces = [{ id, name: workspaceName(cfg.workspace), path: cfg.workspace }];
     cfg.activeWorkspaceId = id;
   }
+  cfg.workspacesInitialized = true;
   if (!cfg.workspaces.some(w => w.id === cfg.activeWorkspaceId)) cfg.activeWorkspaceId = cfg.workspaces[0]?.id || null;
   cfg.workspace = cfg.workspaces.find(w => w.id === cfg.activeWorkspaceId)?.path || cfg.workspace || ROOT;
   try { conversations = JSON.parse(await fs.readFile(CHATS, 'utf8')); if (!Array.isArray(conversations)) conversations = []; }
@@ -136,9 +144,10 @@ const tools = [
   { type: 'function', function: { name: 'read_file', description: 'Read a text file in the current project workspace', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } } },
   { type: 'function', function: { name: 'list_files', description: 'List files in the current project workspace', parameters: { type: 'object', properties: { path: { type: 'string' } } } } },
   { type: 'function', function: { name: 'write_file', description: 'Create or update source code and engineering documents in the current workspace, including README files, design specs, API references, architecture decision records, runbooks, and technical guides.', parameters: { type: 'object', properties: { path: { type: 'string' }, content: { type: 'string' } }, required: ['path', 'content'] } } },
+  { type: 'function', function: { name: 'replace_in_file', description: 'Make a focused, exact replacement in an existing text file. Prefer this over write_file for edits to an existing file because it is smaller and safer. The target text must occur exactly once.', parameters: { type: 'object', properties: { path: { type: 'string' }, target: { type: 'string' }, replacement: { type: 'string' } }, required: ['path', 'target', 'replacement'] } } },
   { type: 'function', function: { name: 'run_command', description: 'Run a shell command in the current project workspace', parameters: { type: 'object', properties: { command: { type: 'string' } }, required: ['command'] } } }
 ];
-function providerRequest(url, headers, body, method = 'POST') {
+function providerRequest(url, headers, body, method = 'POST', timeout = PROVIDER_TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
     const target = new URL(url);
     const secure = target.protocol === 'https:';
@@ -165,6 +174,7 @@ function providerRequest(url, headers, body, method = 'POST') {
         });
       });
     });
+    request.setTimeout(timeout, () => request.destroy(Error(`The provider did not respond within ${Math.round(timeout / 1000)} seconds.`)));
     request.on('error', error => reject(Error(`Could not connect to ${target.host}: ${error.message}`)));
     request.end(payload || undefined);
   });
@@ -193,25 +203,34 @@ export async function searchWeb(query) {
   if (!results.length) throw Error('The search provider returned no readable results.');
   return results;
 }
-async function invoke(messages, toolset) {
+function outputTokenLimit() {
+  return Math.max(512, Math.min(32768, Number(cfg.maxOutputTokens) || 8192));
+}
+async function invoke(messages, toolset, emit = () => {}) {
   const provider = cfg.provider;
   const headers = { 'content-type': 'application/json' };
   let url, body;
-  const enabled = toolset ? tools.filter(t => cfg.approval === 'auto' || t.function.name !== 'run_command') : undefined;
+  const enabled = toolset ? tools : undefined;
   if (provider === 'Anthropic') {
-    url = (cfg.baseUrl || 'https://api.anthropic.com').replace(/\/$/, '') + '/v1/messages';
+    url = (cfg.baseUrl || 'https://api.anthropic.com').replace(/\/v1\/?$/, '').replace(/\/$/, '') + '/v1/messages';
     headers['x-api-key'] = cfg.apiKey; headers['anthropic-version'] = '2023-06-01';
     const system = messages.filter(m => m.role === 'system').map(m => m.content).join('\n\n');
-    body = { model: cfg.model, max_tokens: 4096, system, messages: messages.filter(m => m.role !== 'system').map(m => ({ role: m.role, content: m.content })), tools: enabled?.map(t => ({ name: t.function.name, description: t.function.description, input_schema: t.function.parameters })) };
+    body = { model: cfg.model, max_tokens: outputTokenLimit(), system, messages: messages.filter(m => m.role !== 'system').map(m => ({ role: m.role, content: m.content })), tools: enabled?.map(t => ({ name: t.function.name, description: t.function.description, input_schema: t.function.parameters })) };
   } else {
     url = (cfg.baseUrl || 'https://api.openai.com/v1').replace(/\/$/, '') + '/chat/completions';
     if (provider === 'Ollama' && !url.includes('/v1')) url = cfg.baseUrl.replace(/\/$/, '') + '/v1/chat/completions';
     if (cfg.apiKey) headers.authorization = 'Bearer ' + cfg.apiKey;
-    body = { model: cfg.model, messages, max_tokens: 4096, tools: enabled, tool_choice: enabled ? 'auto' : undefined, stream: false };
+    body = { model: cfg.model, messages, max_tokens: outputTokenLimit(), tools: enabled, tool_choice: enabled ? 'auto' : undefined, stream: false };
   }
   let response;
   for (let attempt = 0; attempt < 3; attempt++) {
-    response = await providerRequest(url, headers, body);
+    if (attempt) emit({ type: 'status', message: `Retrying the model request (${attempt + 1}/3)…` });
+    try { response = await providerRequest(url, headers, body); }
+    catch (error) {
+      if (attempt === 2) throw error;
+      await new Promise(resolve => setTimeout(resolve, 800 * (attempt + 1)));
+      continue;
+    }
     if (response.ok) break;
     const retryable = [429, 502, 503, 504].includes(response.status);
     if (!retryable || attempt === 2) {
@@ -232,25 +251,74 @@ async function invoke(messages, toolset) {
       : 800 * (attempt + 1);
     await new Promise(resolve => setTimeout(resolve, delay));
   }
-  const data = await response.json();
+      let data;
+      try { data = await response.json(); }
+      catch { throw Error(`${provider} returned an incomplete or invalid JSON response. No tool was executed. Try again, or use a smaller task/model response.`); }
   if (provider === 'Anthropic') {
+    if (data.error) throw Error(`${provider}: ${data.error.message || 'The provider returned an error.'}`);
     const blocks = data.content || [];
-    return { text: blocks.filter(b => b.type === 'text').map(b => b.text).join('\n'), calls: blocks.filter(b => b.type === 'tool_use').map(b => ({ id: b.id, name: b.name, args: b.input })), raw: blocks, usage: data.usage };
+    return { text: blocks.filter(b => b.type === 'text').map(b => b.text).join('\n'), calls: blocks.filter(b => b.type === 'tool_use').map(b => ({ id: b.id, name: b.name, args: b.input })), raw: blocks, usage: data.usage, truncated: data.stop_reason === 'max_tokens' };
   }
+  if (data.error) throw Error(`${provider}: ${data.error.message || 'The provider returned an error.'}`);
+  if (!data.choices?.[0]) throw Error(`${provider} returned no model response. Check the selected model and endpoint.`);
   const msg = data.choices?.[0]?.message || {};
-  return { text: msg.content || '', calls: (msg.tool_calls || []).map(c => ({ id: c.id, name: c.function.name, args: JSON.parse(c.function.arguments || '{}') })), raw: msg, usage: data.usage };
+  const calls = (msg.tool_calls || []).map(c => {
+    const rawArguments = c.function.arguments || '{}';
+    try {
+      const args = JSON.parse(rawArguments);
+      if (!args || typeof args !== 'object' || Array.isArray(args)) throw Error('Tool arguments must be a JSON object.');
+      return { id: c.id, name: c.function.name, args };
+    }
+    catch (error) { return { id: c.id, name: c.function.name, args: { _invalidArguments: true, _parseError: error.message }, rawArguments }; }
+  });
+  return { text: msg.content || '', calls, raw: msg, usage: data.usage, truncated: data.choices?.[0]?.finish_reason === 'length' };
 }
-async function toolCall(call, workspaceId) {
+function commandOutput(command, workspaceId) {
+  return new Promise(resolve => {
+    const child = spawn(command, { cwd: requireWorkspace(workspaceId), shell: true, windowsHide: true }); let output = '', settled = false;
+    const finish = value => { if (!settled) { settled = true; clearTimeout(timer); resolve(value); } };
+    const append = chunk => { output += chunk.toString(); if (output.length > 30000) output = output.slice(-30000); };
+    child.stdout.on('data', append); child.stderr.on('data', append);
+    child.on('error', error => finish(`Could not start command: ${error.message}`));
+    child.on('close', code => finish(`Exit code ${code}\n${output}`));
+    const timer = setTimeout(() => { child.kill(); finish(`Command timed out after 120 seconds.\n${output}`); }, 120000);
+  });
+}
+async function toolCall(call, workspaceId, emit = () => {}) {
+  if (call.args?._invalidArguments) return 'The model returned incomplete JSON for this tool call, so Orion did not run it. Retry the call with valid JSON arguments. Error: ' + call.args._parseError;
   switch (call.name) {
-    case 'read_file': return await fs.readFile(await checked(call.args.path, workspaceId), 'utf8');
+    case 'read_file': {
+      const file = await checked(call.args.path, workspaceId);
+      const stat = await fs.stat(file);
+      if (stat.size > 250000) return `Refusing to read ${call.args.path}: it is ${(stat.size / 1024).toFixed(0)} KB. Use run_command to inspect a relevant range instead.`;
+      return await fs.readFile(file, 'utf8');
+    }
     case 'list_files': return JSON.stringify(await fs.readdir(await checked(call.args.path || '.', workspaceId)));
     case 'write_file': { const p = await checked(call.args.path, workspaceId); await fs.mkdir(path.dirname(p), { recursive: true }); await fs.writeFile(p, call.args.content); return `Wrote ${call.args.path}`; }
-    case 'run_command': return await new Promise(resolve => {
-      if (cfg.approval !== 'auto') return resolve('Command not executed: approval mode is set to ask. Show the command to the user.');
-      const child = spawn(call.args.command, { cwd: requireWorkspace(workspaceId), shell: true, windowsHide: true }); let out = '';
-      child.stdout.on('data', d => out += d); child.stderr.on('data', d => out += d);
-      child.on('close', code => resolve(`Exit code ${code}\n${out.slice(0, 12000)}`));
-    });
+    case 'replace_in_file': {
+      const p = await checked(call.args.path, workspaceId);
+      const source = await fs.readFile(p, 'utf8');
+      const target = String(call.args.target ?? '');
+      const replacement = String(call.args.replacement ?? '');
+      if (!target) return 'Replacement target cannot be empty.';
+      const occurrences = source.split(target).length - 1;
+      if (occurrences !== 1) return `The replacement target occurred ${occurrences} times. Read the file and use a unique exact target; no changes were made.`;
+      await fs.writeFile(p, source.replace(target, replacement));
+      return `Updated ${call.args.path} with one exact replacement.`;
+    }
+    case 'run_command': {
+      if (cfg.approval !== 'full') {
+        const id = randomUUID();
+        emit({ type: 'approval', id, command: String(call.args.command || ''), workspace: getWorkspace(workspaceId)?.name || 'Project' });
+        const approved = await new Promise(resolve => {
+          const timeout = setTimeout(() => { pendingApprovals.delete(id); resolve(false); }, 300000);
+          pendingApprovals.set(id, value => { clearTimeout(timeout); pendingApprovals.delete(id); resolve(value); });
+        });
+        if (!approved) return 'The user declined this command. Continue safely without running it.';
+      }
+      emit({ type: 'activity', message: `Running: ${String(call.args.command || '').slice(0, 180)}` });
+      return await commandOutput(String(call.args.command || ''), workspaceId);
+    }
     default: return 'Unknown tool';
   }
 }
@@ -316,6 +384,12 @@ app.patch('/api/settings', async (req, res) => {
   if (req.body.apiKey?.startsWith('********')) cfg.apiKey = previousKey;
   await persistSettings(); res.json({ ok: true });
 });
+app.post('/api/approvals/:id', async (req, res) => {
+  const resolve = pendingApprovals.get(req.params.id);
+  if (!resolve) return res.status(404).json({ error: 'This command request has expired.' });
+  resolve(req.body.approved === true);
+  res.json({ ok: true });
+});
 app.get('/api/workspaces', async (_req, res) => { await load(); res.json({ workspaces: cfg.workspaces, activeWorkspaceId: cfg.activeWorkspaceId }); });
 app.post('/api/workspaces', async (req, res) => {
   await load();
@@ -335,11 +409,19 @@ app.patch('/api/workspaces/active', async (req, res) => {
   cfg.activeWorkspaceId = workspace.id; cfg.workspace = workspace.path; await persistSettings(); res.json({ workspace, activeWorkspaceId: workspace.id });
 });
 app.delete('/api/workspaces/:id', async (req, res) => {
-  await load(); if (cfg.workspaces.length <= 1) return res.status(400).json({ error: 'Keep at least one project workspace.' });
-  if (conversations.some(chat => chat.workspaceId === req.params.id)) return res.status(400).json({ error: 'Delete this project\'s saved chats before removing its workspace.' });
+  await load();
+  const existing = getWorkspace(req.params.id);
+  if (!existing) return res.status(404).json({ error: 'Project not found.' });
+  const deletedChats = conversations.filter(chat => chat.workspaceId === req.params.id).length;
   cfg.workspaces = cfg.workspaces.filter(w => w.id !== req.params.id);
-  if (cfg.activeWorkspaceId === req.params.id) { cfg.activeWorkspaceId = cfg.workspaces[0].id; cfg.workspace = cfg.workspaces[0].path; }
-  await persistSettings(); res.json({ workspaces: cfg.workspaces, activeWorkspaceId: cfg.activeWorkspaceId });
+  cfg.workspacesInitialized = true;
+  conversations = conversations.filter(chat => chat.workspaceId !== req.params.id);
+  if (cfg.activeWorkspaceId === req.params.id) {
+    cfg.activeWorkspaceId = cfg.workspaces[0]?.id || null;
+    cfg.workspace = cfg.workspaces[0]?.path || ROOT;
+  }
+  await Promise.all([persistSettings(), persistChats()]);
+  res.json({ workspaces: cfg.workspaces, activeWorkspaceId: cfg.activeWorkspaceId, deletedChats });
 });
 app.post('/api/workspace', async (req, res) => {
   await load();
@@ -371,6 +453,8 @@ app.get('/api/tree', async (req, res) => {
 app.get('/api/file', async (req, res) => { try { const p = await checked(req.query.path, req.query.workspaceId || cfg.activeWorkspaceId); const st = await fs.stat(p); if (st.size > 1e6) throw Error('File exceeds 1 MB'); res.json({ path: req.query.path, content: await fs.readFile(p, 'utf8') }); } catch (e) { res.status(400).json({ error: e.message }); } });
 app.put('/api/file', async (req, res) => { try { const p = await checked(req.body.path, req.body.workspaceId || cfg.activeWorkspaceId); await fs.mkdir(path.dirname(p), { recursive: true }); await fs.writeFile(p, String(req.body.content ?? '')); res.json({ ok: true }); } catch (e) { res.status(400).json({ error: e.message }); } });
 app.post('/api/command', async (req, res) => {
+  await load();
+  if (cfg.approval !== 'full' && req.body.approved !== true) return res.status(403).json({ error: 'Approve this command in Orion before it runs.', requiresApproval: true });
   const command = String(req.body.command || ''), id = req.body.workspaceId || cfg.activeWorkspaceId;
   if (!command.trim()) return res.status(400).json({ error: 'Command is required' });
   try {
@@ -415,6 +499,9 @@ app.post('/api/git/action', async (req, res) => {
 });
 
 app.post('/api/chat', async (req, res) => {
+  res.status(200).set({ 'content-type': 'application/x-ndjson; charset=utf-8', 'cache-control': 'no-cache', 'x-accel-buffering': 'no' });
+  res.flushHeaders();
+  const emit = event => { if (!res.writableEnded) res.write(JSON.stringify(event) + '\n'); };
   try {
     await load();
     const { messages = [], toolsEnabled = true, workspaceId = null, webSearch: wantsWeb = false } = req.body;
@@ -432,24 +519,36 @@ app.post('/api/chat', async (req, res) => {
         } catch (error) { webContext = `\n\nWeb search was requested but failed: ${error.message}. Be clear that live web results could not be retrieved.`; }
       }
     }
-    const system = `You are Orion, a practical assistant for software developers and engineers. In Agentic mode, help design, implement, review, debug, and test software, and create or improve engineering documents such as technical specifications, architecture notes, API references, READMEs, runbooks, and implementation plans. Keep code and documentation clear, accurate, and useful to the intended team. Answer naturally and use your own knowledge. ${workspace ? `Work only in this project workspace: ${workspace}. Use tools for project inspection and edits.` : 'This is a normal assistant chat with no local file access; do not claim to inspect or change files.'} ${mode === 'agentic' && cfg.approval === 'ask' ? 'Terminal commands require user approval; do not claim to run commands. Show the command to the user instead.' : ''}${webContext}\n${soul}`;
+    const system = `You are Orion, a practical assistant for software developers and engineers. In Agentic mode, help design, implement, review, debug, and test software, and create or improve engineering documents such as technical specifications, architecture notes, API references, READMEs, runbooks, and implementation plans. Keep code and documentation clear, accurate, and useful to the intended team. Work in small, verifiable steps: inspect before changing files, make cohesive changes, and verify relevant checks. Keep generated files and tool arguments reasonably sized. Summarize progress in concise user-visible updates without exposing private chain-of-thought. Answer naturally and use your own knowledge. ${workspace ? `Work only in this project workspace: ${workspace}. Use tools for project inspection and edits.` : 'This is a normal assistant chat with no local file access; do not claim to inspect or change files.'} ${mode === 'agentic' && cfg.approval === 'ask' ? 'Before any shell command, Orion will ask the user for approval. Never claim a command ran unless the tool result confirms it.' : ''}${webContext}\n${soul}`;
+    emit({ type: 'status', message: mode === 'agentic' ? 'Reviewing the request and project context…' : wantsWeb ? 'Searching for current sources…' : 'Preparing a response…' });
     const compacted = await compactMessages(messages, system, contextWindow);
     const history = compacted.messages;
     const allowTools = Boolean(mode === 'agentic' && workspace && toolsEnabled);
-    let result = await invoke(history, allowTools), actions = [];
-    for (let i = 0; i < 5 && result.calls.length; i++) {
+    emit({ type: 'status', message: allowTools ? 'Planning project changes…' : 'Contacting the model…' });
+    let result = await invoke(history, allowTools, emit), actions = [], toolCalls = 0, stoppedForLimit = false;
+    const startedAt = Date.now();
+    for (let i = 0; i < MAX_AGENT_ROUNDS && result.calls.length; i++) {
+      if (Date.now() - startedAt > MAX_AGENT_RUNTIME_MS || toolCalls + result.calls.length > MAX_AGENT_TOOL_CALLS) { stoppedForLimit = true; break; }
+      emit({ type: 'status', message: `Working through project step ${i + 1}…` });
       if (cfg.provider === 'Anthropic') {
         history.push({ role: 'assistant', content: result.raw });
-        for (const call of result.calls) { const value = await toolCall(call, workspaceId); actions.push({ name: call.name, args: call.args, result: String(value).slice(0, 1800) }); history.push({ role: 'user', content: [{ type: 'tool_result', tool_use_id: call.id, content: String(value) }] }); }
+        for (const call of result.calls) { emit({ type: 'activity', message: `${call.name.replaceAll('_', ' ')}${call.args.path ? ` · ${call.args.path}` : ''}` }); const value = await toolCall(call, workspaceId, emit); actions.push({ name: call.name, args: call.args, result: String(value).slice(0, 1800) }); history.push({ role: 'user', content: [{ type: 'tool_result', tool_use_id: call.id, content: String(value) }] }); }
       } else {
         history.push({ role: 'assistant', content: result.text || null, tool_calls: result.raw.tool_calls });
-        for (const call of result.calls) { const value = await toolCall(call, workspaceId); actions.push({ name: call.name, args: call.args, result: String(value).slice(0, 1800) }); history.push({ role: 'tool', tool_call_id: call.id, name: call.name, content: String(value) }); }
+        for (const call of result.calls) { emit({ type: 'activity', message: `${call.name.replaceAll('_', ' ')}${call.args.path ? ` · ${call.args.path}` : ''}` }); const value = await toolCall(call, workspaceId, emit); actions.push({ name: call.name, args: call.args, result: String(value).slice(0, 1800) }); history.push({ role: 'tool', tool_call_id: call.id, name: call.name, content: String(value) }); }
       }
-      result = await invoke(history, allowTools);
+      emit({ type: 'status', message: 'Reviewing tool results…' });
+      toolCalls += result.calls.length;
+      result = await invoke(history, allowTools, emit);
     }
+    if (result.calls.length && !stoppedForLimit) stoppedForLimit = true;
     const used = result.usage?.input_tokens ?? result.usage?.prompt_tokens ?? estimateTokens(history);
-    res.json({ text: result.text || 'Done.', actions, context: { used: Math.min(used, contextWindow), limit: contextWindow, compacted: compacted.compacted }, compactedMessages: compacted.compacted ? compacted.compactedMessages : null });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+    const continuation = stoppedForLimit || result.truncated;
+    if (continuation && !result.text) result = { ...result, text: 'I paused after a safe work checkpoint. Choose Continue to keep working from the changes already made.' };
+    const text = result.text || (result.calls.length ? 'I reached the tool-call limit for this turn. Say “continue” and I’ll pick up from the latest completed step.' : 'Done.');
+    emit({ type: 'done', response: { text, actions, continuation, context: { used: Math.min(used, contextWindow), limit: contextWindow, compacted: compacted.compacted }, compactedMessages: compacted.compacted ? compacted.compactedMessages : null } });
+  } catch (e) { emit({ type: 'error', error: e.message }); }
+  finally { res.end(); }
 });
 
 const here = path.dirname(fileURLToPath(import.meta.url));

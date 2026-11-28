@@ -42,6 +42,7 @@ async function createWindow() {
     minHeight: 680,
     backgroundColor: '#10100f',
     title: 'Orion',
+    icon: path.join(__dirname, '..', app.isPackaged ? 'dist' : 'public', 'orion-logo.svg'),
     show: false,
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),

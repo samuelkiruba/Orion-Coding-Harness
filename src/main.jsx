@@ -1,10 +1,10 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { Activity, ArrowDownToLine, ArrowUp, BrainCircuit, Check, ChevronDown, ChevronRight, Circle, CircleDot, Code2, Copy, File, FileCode2, Folder, FolderOpen, GitBranch, GitCommitHorizontal, GitPullRequest, Globe, History, LoaderCircle, MessageSquare, MoreHorizontal, PanelLeftClose, PanelLeftOpen, PanelRightClose, PanelRightOpen, Plus, Search, Settings, Shield, Sparkles, Terminal, Trash2, X, Save, Eye, EyeOff, Sun, Moon, Monitor, RefreshCw, Upload, Download, Files, AlertCircle } from 'lucide-react';
-import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
-import rehypeHighlight from 'rehype-highlight';
+import { Activity, ArrowDownToLine, ArrowUp, BrainCircuit, Check, CheckCircle2, ChevronDown, ChevronRight, Circle, CircleDot, Code2, File, FileCode2, Folder, FolderOpen, GitBranch, GitCommitHorizontal, GitPullRequest, Globe, History, LoaderCircle, MessageSquare, MoreHorizontal, PanelLeftClose, PanelLeftOpen, PanelRightClose, PanelRightOpen, Paperclip, Plus, Search, Settings, Shield, Sparkles, Terminal, Trash2, X, Save, Eye, EyeOff, Sun, Moon, Monitor, RefreshCw, Upload, Download, Files, AlertCircle, SquareTerminal, CircleHelp } from 'lucide-react';
 import './style.css';
+import orionLogo from '/orion-logo.svg';
+
+const MarkdownRenderer = lazy(() => import('./Markdown.jsx'));
 
 const api = async (url, opts = {}) => {
   const base = window.orionDesktop ? 'http://127.0.0.1:4177/api' : '/api';
@@ -13,6 +13,29 @@ const api = async (url, opts = {}) => {
   if (!response.ok) throw Error(data.error || 'Request failed');
   return data;
 };
+async function streamChat(body, onEvent) {
+  const base = window.orionDesktop ? 'http://127.0.0.1:4177/api' : '/api';
+  const response = await fetch(base + '/chat', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  if (!response.ok) { const data = await response.json(); throw Error(data.error || 'Request failed'); }
+  const reader = response.body.getReader(), decoder = new TextDecoder(); let buffer = '', result;
+  const consume = line => {
+    if (!line.trim()) return;
+    const event = JSON.parse(line);
+    onEvent(event);
+    if (event.type === 'done') result = event.response;
+    if (event.type === 'error') throw Error(event.error || 'The model request failed');
+  };
+  while (true) {
+    const { value, done } = await reader.read();
+    buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
+    const lines = buffer.split('\n'); buffer = lines.pop() || '';
+    for (const line of lines) consume(line);
+    if (done) break;
+  }
+  if (buffer.trim()) consume(buffer);
+  if (!result) throw Error('The model connection ended before Orion received a complete response.');
+  return result;
+}
 const providers = {
   OpenAI: { baseUrl: 'https://api.openai.com/v1', model: 'gpt-4.1' },
   Anthropic: { baseUrl: 'https://api.anthropic.com', model: 'claude-sonnet-4-20250514' },
@@ -23,29 +46,34 @@ const providers = {
 const estimate = messages => Math.ceil(messages.reduce((n, m) => n + String(m.content || '').length + 12, 0) / 4);
 const contextFor = (settings) => Number(settings?.contextWindow) || (settings?.provider === 'Anthropic' ? 200000 : settings?.provider === 'DeepSeek' ? 65536 : settings?.provider === 'Ollama' ? 32768 : settings?.model?.includes('4.1') ? 1048576 : 128000);
 
-function textFromNodes(node) {
-  if (typeof node === 'string' || typeof node === 'number') return String(node);
-  if (Array.isArray(node)) return node.map(textFromNodes).join('');
-  return textFromNodes(node?.props?.children);
+function MarkdownContent({ children }) {
+  return <Suspense fallback={<span className="md-loading">{children}</span>}><MarkdownRenderer>{children}</MarkdownRenderer></Suspense>;
 }
 
-function MarkdownCode({ children }) {
-  const [copied, setCopied] = useState(false);
-  const language = children?.props?.className?.match(/language-([\w-]+)/)?.[1] || 'code';
-  const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(textFromNodes(children).replace(/\n$/, ''));
-      setCopied(true); window.setTimeout(() => setCopied(false), 1400);
-    } catch { setCopied(false); }
-  };
-  return <div className="md-code-block"><div className="md-code-head"><span>{language}</span><button type="button" onClick={copy} aria-label="Copy code">{copied ? <Check size={12}/> : <Copy size={12}/>} {copied ? 'Copied' : 'Copy'}</button></div><pre>{children}</pre></div>;
+function OrionMark({ className = '' }) { return <img className={`orion-mark ${className}`} src={orionLogo} alt="Orion"/>; }
+
+function AgentProgress({ items, busy, approval, respondToApproval }) {
+  const [expanded, setExpanded] = useState(busy);
+  useEffect(() => { if (busy || approval) setExpanded(true); }, [busy, approval]);
+  if (!items.length) return null;
+  return <section className="agent-progress" aria-live="polite">
+    <header><button className="progress-toggle" onClick={() => setExpanded(value => !value)} aria-expanded={expanded}><Activity size={14}/><b>{busy ? 'Orion is working' : `${items.length} steps completed`}</b>{busy && <LoaderCircle size={13} className="spin"/>}{expanded ? <ChevronDown size={14}/> : <ChevronRight size={14}/>}</button></header>
+    {(expanded || busy || approval) && <ol>{items.map((item, index) => <li key={index} className={item.type}>
+      <span>{item.type === 'activity' ? <SquareTerminal size={12}/> : <Circle size={9}/>}</span>{item.message}
+    </li>)}</ol>}
+    {approval && <div className="command-approval">
+      <div><CircleHelp size={14}/><b>Allow this command?</b><span>{approval.workspace}</span></div>
+      <code>{approval.command}</code>
+      <footer><button className="secondary" onClick={() => respondToApproval(false)}><X size={13}/>Deny</button><button className="primary" onClick={() => respondToApproval(true)}><Check size={13}/>Allow once</button></footer>
+    </div>}
+  </section>;
 }
-function MarkdownContent({ children }) {
-  return <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[[rehypeHighlight, { detect: true, ignoreMissing: true }]]} components={{
-    pre: MarkdownCode,
-    a: ({node, ...props}) => <a {...props} target="_blank" rel="noreferrer noopener"/> ,
-    table: ({node, ...props}) => <div className="md-table-wrap"><table {...props}/></div>
-  }}>{children || ''}</ReactMarkdown>;
+
+function ChangedFiles({ actions = [] }) {
+  const [expanded, setExpanded] = useState(false);
+  const files = [...new Map(actions.filter(action => ['write_file', 'replace_in_file'].includes(action.name) && action.args?.path).map(action => [action.args.path, action.name])).entries()];
+  if (!files.length) return null;
+  return <section className="changed-files"><button onClick={() => setExpanded(value => !value)} aria-expanded={expanded}><CheckCircle2 size={14}/><span>{files.length} file{files.length === 1 ? '' : 's'} changed</span>{expanded ? <ChevronDown size={13}/> : <ChevronRight size={13}/>}</button>{expanded && <ul>{files.map(([path, action]) => <li key={path}><FileCode2 size={13}/><code>{path}</code><span>{action === 'write_file' ? 'Written' : 'Updated'}</span></li>)}</ul>}</section>;
 }
 
 function App() {
@@ -68,6 +96,8 @@ function App() {
   const [dirty, setDirty] = useState(false);
   const [input, setInput] = useState('');
   const [busy, setBusy] = useState(false);
+  const [agentActivity, setAgentActivity] = useState([]);
+  const [commandApproval, setCommandApproval] = useState(null);
   const [showSettings, setShowSettings] = useState(false);
   const [settingsTab, setSettingsTab] = useState('Models');
   const [rightOpen, setRightOpen] = useState(true);
@@ -84,6 +114,7 @@ function App() {
   const [terminalOpen, setTerminalOpen] = useState(false);
   const [command, setCommand] = useState('');
   const [terminalOutput, setTerminalOutput] = useState('');
+  const [pathReferences, setPathReferences] = useState([]);
   const endRef = useRef(null);
   const inputRef = useRef(null);
 
@@ -130,19 +161,30 @@ function App() {
     })();
   }, []);
   useEffect(() => { if (settings) document.documentElement.dataset.theme = settings.theme || 'system'; }, [settings?.theme]);
+  useEffect(() => {
+    const dragOver = event => { if (event.dataTransfer?.types?.includes('Files')) event.preventDefault(); };
+    const drop = event => { if (event.dataTransfer?.files?.length) captureDroppedPaths(event); };
+    window.addEventListener('dragover', dragOver);
+    window.addEventListener('drop', drop);
+    return () => { window.removeEventListener('dragover', dragOver); window.removeEventListener('drop', drop); };
+  }, []);
   useEffect(() => { if (workspaceId) { setTreePath(''); refreshTree('', workspaceId); refreshGit(workspaceId); } else { setTree([]); setGit(null); setFile(null); } }, [workspaceId]);
   useEffect(() => { endRef.current?.scrollIntoView({ behavior: 'smooth' }); }, [visibleMessages.length, busy]);
 
   async function newConversation(id = null) {
+    if (busy) { notify('Wait for the current response to finish before starting another chat.'); return null; }
     const chat = { id: crypto.randomUUID(), title: 'New chat', workspaceId: id, messages: [], mode: id ? 'agentic' : 'assistant', createdAt: Date.now(), updatedAt: Date.now() };
     setDraftConversation(chat); setConversationId(chat.id); setMessages([]); setMode(chat.mode); setWebSearch(false); setContext(null); setFile(null); setDirty(false); setTreePath(''); setTerminalOutput('');
+    setAgentActivity([]); setCommandApproval(null); setPathReferences([]);
     closeNavOnMobile();
     if (id) { refreshTree('', id); refreshGit(id); } else { setTree([]); setGit(null); }
     return chat;
   }
   async function chooseConversation(chat) {
+    if (busy) { notify('Wait for the current response to finish before switching chats.'); return; }
     if (dirty && !window.confirm('Discard unsaved file changes?')) return;
     setDraftConversation(null); setConversationId(chat.id); setMessages(chat.messages || []); setMode(chat.mode || (chat.workspaceId ? 'agentic' : 'assistant')); setWebSearch(false); setContext(null); setFile(null); setDirty(false); setTreePath('');
+    setAgentActivity([]); setCommandApproval(null); setPathReferences([]);
     closeNavOnMobile();
     if (chat.workspaceId) { refreshTree('', chat.workspaceId); refreshGit(chat.workspaceId); } else { setTree([]); setGit(null); }
   }
@@ -153,13 +195,14 @@ function App() {
     setConversations(list => [updated, ...list.filter(c => c.id !== updated.id)].sort((a, b) => b.updatedAt - a.updatedAt));
   }
   async function deleteConversation(id, event) {
-    event.stopPropagation(); await api(`/conversations/${id}`, { method: 'DELETE' });
+    event.stopPropagation(); if (busy) { notify('Wait for the current response to finish before deleting a chat.'); return; } await api(`/conversations/${id}`, { method: 'DELETE' });
     const remaining = conversations.filter(c => c.id !== id); setConversations(remaining);
     if (conversationId === id) {
       if (remaining.length) chooseConversation(remaining[0]); else await newConversation(null);
     }
   }
   async function addWorkspace() {
+    if (busy) { notify('Wait for the current response to finish before switching projects.'); return; }
     const folder = window.orionDesktop ? await window.orionDesktop.selectWorkspace(activeWorkspace?.path) : window.prompt('Enter an existing project folder path:');
     if (!folder) return;
     try {
@@ -169,13 +212,25 @@ function App() {
     } catch (error) { notify(error.message); }
   }
   async function selectWorkspace(id) {
+    if (busy) { notify('Wait for the current response to finish before switching projects.'); return; }
     try {
       await api('/workspaces/active', { method: 'PATCH', body: JSON.stringify({ id }) });
       setActiveWorkspaceId(id); await newConversation(id);
     } catch (error) { notify(error.message); }
   }
   async function removeWorkspace(id) {
-    try { const result = await api(`/workspaces/${id}`, { method: 'DELETE' }); setWorkspaces(result.workspaces); setActiveWorkspaceId(result.activeWorkspaceId); notify('Project removed from Orion'); }
+    if (busy) { notify('Wait for the current response to finish before removing a project.'); return; }
+    const project = workspaces.find(item => item.id === id);
+    const chatCount = conversations.filter(chat => chat.workspaceId === id).length;
+    if (dirty && workspaceId === id && !window.confirm('Discard unsaved file edits before removing this project?')) return;
+    if (!window.confirm(`Remove ${project?.name || 'this project'} from Orion and delete ${chatCount} saved project chat${chatCount === 1 ? '' : 's'}? Files on disk will be kept.`)) return;
+    try {
+      const result = await api(`/workspaces/${id}`, { method: 'DELETE' });
+      setWorkspaces(result.workspaces); setActiveWorkspaceId(result.activeWorkspaceId);
+      setConversations(list => list.filter(chat => chat.workspaceId !== id));
+      if (currentConversation?.workspaceId === id) { setMode('assistant'); await newConversation(null); }
+      notify(`Project removed${result.deletedChats ? ` with ${result.deletedChats} chat${result.deletedChats === 1 ? '' : 's'}` : ''}`);
+    }
     catch (error) { notify(error.message); }
   }
   async function changeWorkspace() { await addWorkspace(); }
@@ -222,27 +277,53 @@ function App() {
   async function saveSoul() { await api('/soul', { method: 'PUT', body: JSON.stringify({ content: soul }) }); setSoulExists(true); notify('SOUL.md saved'); }
   async function deleteSoul() { await api('/soul', { method: 'DELETE' }); setSoul(''); setSoulExists(false); notify('SOUL.md deleted'); }
 
-  async function send() {
-    if (!input.trim() || busy || !currentConversation) return;
-    const userMessage = { role: 'user', content: input.trim() };
+  async function captureDroppedPaths(event) {
+    event.preventDefault();
+    const files = [...(event.dataTransfer?.files || [])];
+    if (!files.length) return;
+    const paths = files.map(file => {
+      try { return window.orionDesktop?.getDroppedPath?.(file) || ''; } catch { return ''; }
+    }).filter(Boolean);
+    if (!paths.length) { notify('Path references are available in the Orion desktop app. No file content was uploaded.'); return; }
+    setPathReferences(current => [...new Set([...current, ...paths])]);
+    notify(`${paths.length} local path${paths.length === 1 ? '' : 's'} added without uploading files`);
+  }
+  async function send(continuationPrompt = null) {
+    const prompt = continuationPrompt || input.trim();
+    if (!prompt || busy || !currentConversation) return;
+    const referenceNote = pathReferences.length ? `\n\nLocal path references (not uploaded):\n${pathReferences.map(item => `- ${item}`).join('\n')}` : '';
+    const userMessage = { role: 'user', content: prompt + referenceNote };
     const submitted = [...messages, userMessage];
     const title = currentConversation.title === 'New chat' ? userMessage.content.slice(0, 54) : currentConversation.title;
-    setMessages(submitted); setInput(''); setBusy(true);
+    setMessages(submitted); setInput(''); setPathReferences([]); setBusy(true); setAgentActivity([]); setCommandApproval(null);
     let savedChat = currentConversation;
     try {
       savedChat = await api('/conversations', { method: 'POST', body: JSON.stringify({ ...currentConversation, title, mode, messages: submitted }) });
       setDraftConversation(null); setConversations(list => [savedChat, ...list.filter(c => c.id !== savedChat.id)]);
-      const response = await api('/chat', { method: 'POST', body: JSON.stringify({ messages: submitted, workspaceId: mode === 'agentic' ? workspaceId : null, mode, webSearch: mode === 'assistant' && webSearch, toolsEnabled: mode === 'agentic' }) });
+      const response = await streamChat({ messages: submitted, workspaceId: mode === 'agentic' ? workspaceId : null, mode, webSearch: mode === 'assistant' && webSearch, toolsEnabled: mode === 'agentic' }, event => {
+        if (event.type === 'status' || event.type === 'activity') setAgentActivity(items => [...items.slice(-11), { type: event.type, message: event.message }]);
+        if (event.type === 'approval') { setCommandApproval({ id: event.id, command: event.command, workspace: event.workspace }); setAgentActivity(items => [...items, { type: 'status', message: 'Waiting for your command approval' }]); }
+      });
       const baseMessages = response.compactedMessages || submitted;
-      const complete = [...baseMessages, { role: 'assistant', content: response.text, actions: response.actions || [] }];
-      setMessages(complete); setContext(response.context); await saveConversation(savedChat, complete, title, mode);
+      const complete = [...baseMessages, { role: 'assistant', content: response.text, actions: response.actions || [], continuation: Boolean(response.continuation) }];
+      setMessages(complete); setContext(response.context); await saveConversation(savedChat, complete, title, mode); setCommandApproval(null);
       if (response.context?.compacted) notify('Conversation context compacted automatically');
     } catch (error) {
       const complete = [...submitted, { role: 'assistant', error: true, content: error.message }];
       setMessages(complete); await saveConversation(savedChat, complete, title, mode);
-    } finally { setBusy(false); }
+    } finally { setBusy(false); setCommandApproval(null); }
+  }
+  async function continueTask() { await send('Continue from the latest completed checkpoint. Inspect the current project state, then finish the remaining work and verify it.'); }
+  async function respondToApproval(approved) {
+    if (!commandApproval) return;
+    const request = commandApproval;
+    setCommandApproval(null);
+    setAgentActivity(items => [...items, { type: 'activity', message: approved ? 'Command approved' : 'Command declined' }]);
+    try { await api(`/approvals/${encodeURIComponent(request.id)}`, { method: 'POST', body: JSON.stringify({ approved }) }); }
+    catch (error) { notify(error.message); }
   }
   async function executeGit(action) {
+    if (busy) { notify('Wait for the current response to finish before running Git actions.'); return; }
     if (!workspaceId || gitBusy) return; setGitBusy(true);
     try {
       const body = { action, workspaceId };
@@ -256,17 +337,20 @@ function App() {
   }
   async function runCommand(event) {
     event?.preventDefault(); if (!command.trim() || !workspaceId) return;
-    const current = command; setCommand(''); setTerminalOutput(value => `${value}\n$ ${current}\n`);
-    try { const result = await api('/command', { method: 'POST', body: JSON.stringify({ command: current, workspaceId }) }); setTerminalOutput(value => `${value}${result.output}\n[exit ${result.code}]\n`); }
+    if (busy) { notify('Wait for the agent task to finish before running a terminal command.'); return; }
+    const current = command; setCommand('');
+    if (settings.approval !== 'full' && !window.confirm(`Allow this command in ${workspace?.name || 'the project'}?\n\n${current}`)) { setTerminalOutput(value => `${value}\nCommand declined.\n`); return; }
+    setTerminalOutput(value => `${value}\n$ ${current}\n`);
+    try { const result = await api('/command', { method: 'POST', body: JSON.stringify({ command: current, workspaceId, approved: true }) }); setTerminalOutput(value => `${value}${result.output}\n[exit ${result.code}]\n`); }
     catch (error) { setTerminalOutput(value => `${value}${error.message}\n`); }
   }
 
-  if (!settings) return <div className="loading"><div className="logo-mark">✳</div>Orion</div>;
+  if (!settings) return <div className="loading"><OrionMark className="loading-mark"/>Orion</div>;
   const isReady = settings.provider === 'Ollama' || Boolean(settings.apiKey);
 
   return <div className="app">
     <header className="topbar">
-      <div className="brand"><div className="logo-mark">✳</div><span>Orion</span></div>
+      <div className="brand"><OrionMark/><span>Orion</span></div>
       <div className="mode-switch" role="tablist" aria-label="Chat mode"><button role="tab" aria-selected={mode==='assistant'} className={mode==='assistant'?'active':''} onClick={()=>setMode('assistant')}><Sparkles size={14}/>Assistant</button><button role="tab" aria-selected={mode==='agentic'} className={mode==='agentic'?'active':''} onClick={()=>setMode('agentic')}><Code2 size={14}/>Agentic</button></div>
       <div className="top-actions"><span className={'connection '+(isReady?'':'needs-setup')}><i/>{isReady ? settings.provider : `Set up ${settings.provider}`}</span><button className="icon-button" title="Settings" onClick={()=>setShowSettings(true)}><Settings size={16}/></button></div>
     </header>
@@ -276,8 +360,8 @@ function App() {
         <div className="sidebar-actions"><button className="new-chat" onClick={()=>newConversation(null)}><Plus size={15}/>New chat</button><button className="icon-button" title="Add project" onClick={addWorkspace}><Folder size={15}/></button><button className="icon-button" title="Collapse sidebar" onClick={()=>setLeftOpen(false)}><PanelLeftClose size={15}/></button></div>
         <section className="side-section chat-section history-section"><div className="section-head"><span>CHAT HISTORY</span><button className="icon-button small" title="Add project" onClick={addWorkspace}><Plus size={14}/></button></div>
           <div className="chat-list">
-            {workspaces.map(project=>{const projectChats=conversations.filter(chat=>chat.workspaceId===project.id);const collapsed=Boolean(collapsedProjects[project.id]);return <div key={project.id} className="history-group">
-              <div className={'history-head '+(workspaceId===project.id?'active':'')}><button className="history-collapse" aria-label={collapsed?'Expand project chats':'Collapse project chats'} onClick={()=>toggleProjectGroup(project.id)}>{collapsed?<ChevronRight size={14}/>:<ChevronDown size={14}/>}</button><button className="history-project" onClick={()=>selectWorkspace(project.id)} title="Start a new project chat"><Folder size={14}/><span>{project.name}</span></button><button className="history-new" title={`New chat in ${project.name}`} onClick={()=>selectWorkspace(project.id)}><Plus size={14}/></button><button className="history-remove" title="Remove project" onClick={()=>removeWorkspace(project.id)}><MoreHorizontal size={14}/></button></div>
+            {workspaces.length===0&&<div className="empty-note project-empty">No projects. Add a folder to start an agentic project chat.</div>}{workspaces.map(project=>{const projectChats=conversations.filter(chat=>chat.workspaceId===project.id);const collapsed=Boolean(collapsedProjects[project.id]);return <div key={project.id} className="history-group">
+              <div className={'history-head '+(workspaceId===project.id?'active':'')}><button className="history-collapse" aria-label={collapsed?'Expand project chats':'Collapse project chats'} onClick={()=>toggleProjectGroup(project.id)}>{collapsed?<ChevronRight size={14}/>:<ChevronDown size={14}/>}</button><button className="history-project" onClick={()=>selectWorkspace(project.id)} title="Start a new project chat"><Folder size={14}/><span>{project.name}</span></button><button className="history-new" title={`New chat in ${project.name}`} onClick={()=>selectWorkspace(project.id)}><Plus size={14}/></button><button className="history-remove" title="Remove project and its chats" aria-label={`Remove ${project.name} and its chats`} onClick={()=>removeWorkspace(project.id)}><Trash2 size={13}/></button></div>
               {!collapsed&&projectChats.map(chat=><div key={chat.id} className={'chat-row history-chat '+(chat.id===conversationId?'active':'')}><button onClick={()=>chooseConversation(chat)}><MessageSquare size={13}/><span>{chat.title||'New chat'}</span></button><button className="row-more" title="Delete chat" onClick={e=>deleteConversation(chat.id,e)}><Trash2 size={13}/></button></div>)}
             </div>})}
             <div className="history-general"><div className="history-label">GENERAL</div>{conversations.filter(chat=>!chat.workspaceId).map(chat=><div key={chat.id} className={'chat-row history-chat '+(chat.id===conversationId?'active':'')}><button onClick={()=>chooseConversation(chat)}><MessageSquare size={13}/><span>{chat.title||'New chat'}</span></button><button className="row-more" title="Delete chat" onClick={e=>deleteConversation(chat.id,e)}><Trash2 size={13}/></button></div>)}{!conversations.some(chat=>!chat.workspaceId)&&<div className="empty-note">General chats will appear here.</div>}</div>
@@ -295,10 +379,11 @@ function App() {
       <main className="main">
         <div className="viewbar">{!leftOpen&&<button className="icon-button" onClick={()=>setLeftOpen(true)}><PanelLeftOpen size={15}/></button>}<div className="view-title">{file?<><Code2 size={14}/>{file.path}{dirty&&<i className="unsaved"/>}</>:<><Sparkles size={14}/>{currentConversation?.title||'New chat'}</>}</div><span className="view-context">{workspace?.name||'General'}</span>{workspace&&<span className="git-indicator"><GitBranch size={12}/>{git?.isRepo?git.branch:'No Git repo'}</span>}<span className="grow"/>{dirty&&<button className="text-button" onClick={saveFile}><Save size={13}/>Save</button>}<span className="model-label">{settings.model}</span><button className="icon-button" onClick={()=>setTerminalOpen(x=>!x)} title="Toggle terminal"><Terminal size={15}/></button><button className="icon-button" onClick={()=>setRightOpen(x=>!x)} title="Toggle details">{rightOpen?<PanelRightClose size={15}/>:<PanelRightOpen size={15}/>}</button></div>
         <section className="editor-area">{file?<textarea className="editor" spellCheck="false" value={file.content} onChange={e=>{setFile({...file,content:e.target.value});setDirty(true)}}/>:<div className="chat-view">
-          {visibleMessages.length===0?<div className="empty-chat"><div className="empty-orb"><Sparkles size={18}/></div><b>{mode==='agentic'&&workspace?`Ready to work in ${workspace.name}`:'What can I help with?'}</b><span>{mode==='agentic'?workspace?'Orion can inspect files, run tools and help with this project.':'Start a project chat to give Orion access to local files and tools.':'Ask anything. Turn on web search when you need current sources.'}</span><div className="prompt-chips">{(mode==='agentic'&&workspace?['Create project docs','Draft a technical spec','Find a bug']:['Design a feature','Draft a technical spec','Review an approach']).map(text=><button key={text} onClick={()=>setInput(text)}>{text}<ArrowUp size={12}/></button>)}</div></div>:visibleMessages.map((message,index)=><article key={index} className={'message '+message.role+(message.error?' error':'')}><div className="message-mark">{message.role==='user'?'You':<Sparkles size={14}/>}</div><div className="message-content"><div className="message-author">{message.role==='user'?'You':'Orion'}{message.role==='assistant'&&message.actions?.length>0&&<span>{message.actions.map(a=>a.name.replace('_',' ')).join(', ')}</span>}</div><div className="message-text"><MarkdownContent>{message.content}</MarkdownContent></div></div></article>)}
-          {busy&&<article className="message assistant"><div className="message-mark">✳</div><div className="thinking"><i/><i/><i/></div></article>}<div ref={endRef}/>
+          {visibleMessages.length===0?<div className="empty-chat"><div className="empty-orb"><Sparkles size={18}/></div><b>{mode==='agentic'&&workspace?`Ready to work in ${workspace.name}`:'What can I help with?'}</b><span>{mode==='agentic'?workspace?'Orion can inspect files, run tools and help with this project.':'Start a project chat to give Orion access to local files and tools.':'Ask anything. Turn on web search when you need current sources.'}</span><div className="prompt-chips">{(mode==='agentic'&&workspace?['Create project docs','Draft a technical spec','Find a bug']:['Design a feature','Draft a technical spec','Review an approach']).map(text=><button key={text} onClick={()=>setInput(text)}>{text}<ArrowUp size={12}/></button>)}</div></div>:visibleMessages.map((message,index)=><article key={index} className={'message '+message.role+(message.error?' error':'')}><div className="message-mark">{message.role==='user'?'You':<Sparkles size={14}/>}</div><div className="message-content"><div className="message-author">{message.role==='user'?'You':'Orion'}{message.role==='assistant'&&message.actions?.length>0&&<span>{message.actions.map(a=>a.name.replace('_',' ')).join(', ')}</span>}</div><div className="message-text"><MarkdownContent>{message.content}</MarkdownContent></div>{message.continuation&&<button className="continue-task" onClick={continueTask} disabled={busy}><ArrowUp size={13}/>Continue task</button>}</div></article>)}
+          {!busy&&visibleMessages.at(-1)?.role==='assistant'&&<ChangedFiles actions={visibleMessages.at(-1).actions}/>} {busy&&<article className="message assistant"><div className="message-mark"><Sparkles size={14}/></div><div className="thinking"><i/><i/><i/></div></article>}<AgentProgress items={agentActivity} busy={busy} approval={commandApproval} respondToApproval={respondToApproval}/><div ref={endRef}/>
         </div>}</section>
         {!file&&<form className="composer" onSubmit={e=>{e.preventDefault();send()}}><textarea ref={inputRef} rows="2" value={input} onChange={e=>setInput(e.target.value)} onKeyDown={e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send()}}} placeholder={mode==='agentic'&&workspace?`Message Orion about ${workspace.name}...`:'Message Orion...'} disabled={busy}/><div className="composer-foot"><div className="composer-options">{mode==='assistant'?<button type="button" className={'web-toggle '+(webSearch?'selected':'')} onClick={()=>setWebSearch(value=>!value)} title="Search the web for current sources"><Globe size={13}/>Web search</button>:<span className="mode-caption"><Code2 size={12}/>Agentic tools {workspace?'enabled':'need a project'}</span>}<span className="keyhint">Shift + Enter</span></div><div className="composer-send"><span>{mode==='agentic'&&workspace?<><Shield size={12}/>{workspace.name}</>:mode==='assistant'?'No local file access':''}</span><button className="send-button" disabled={!input.trim()||busy}>{busy?<LoaderCircle size={15} className="spin"/>:<ArrowUp size={16}/>}</button></div></div></form>}
+        {!file&&pathReferences.length>0&&<div className="path-references"><Paperclip size={13}/><span>Paths only</span>{pathReferences.map(item=><button key={item} title={item} onClick={()=>setPathReferences(current=>current.filter(path=>path!==item))}><FileCode2 size={12}/><em>{item.split(/[\\/]/).at(-1)}</em><X size={11}/></button>)}</div>}
         {terminalOpen&&workspace&&mode==='agentic'&&<section className="terminal"><div className="terminal-head"><span><Terminal size={13}/>Terminal</span><button className="icon-button small" onClick={()=>setTerminalOpen(false)}><X size={14}/></button></div><pre>{terminalOutput||'Project terminal'}</pre><form onSubmit={runCommand}><span>$</span><input value={command} onChange={e=>setCommand(e.target.value)} placeholder="Run a command in this project..."/><button><ArrowUp size={14}/></button></form></section>}
       </main>
 
@@ -316,7 +401,7 @@ function App() {
       {settingsTab==='Workspace'&&<><div className="setting-section"><h3>Project workspaces</h3><p>Keep multiple projects available, each with its own chats and files.</p><button className="primary" onClick={addWorkspace}><Plus size={14}/> Add project folder</button></div><div className="workspace-settings-list">{workspaces.map(w=><div key={w.id} className="workspace-setting-row"><Folder size={15}/><div><b>{w.name}</b><small>{w.path}</small></div>{activeWorkspaceId===w.id&&<span className="active-tag">Active</span>}<button className="icon-button small" title="Remove project" onClick={()=>removeWorkspace(w.id)}><X size={14}/></button></div>)}</div><p className="setting-footnote">Project chats remain linked to their project. General chats have no local file access.</p></>}
       {settingsTab==='SOUL.md'&&<><div className="setting-section"><h3>Personal context</h3><p>Durable preferences Orion can use in conversations.</p><label className="check-row"><input type="checkbox" checked={settings.soulEnabled} onChange={e=>setSettings({...settings,soulEnabled:e.target.checked})}/> Use SOUL.md</label></div>{soulExists?<><textarea className="soul-editor" value={soul} onChange={e=>setSoul(e.target.value)}/><div className="soul-actions"><span>{settings.configDir}/SOUL.md</span><button className="text-danger" onClick={deleteSoul}><Trash2 size={13}/>Delete</button><button className="small-save" onClick={saveSoul}><Save size={13}/>Save file</button></div></>:<div className="soul-empty"><BrainCircuit size={22}/><b>No SOUL.md file</b><button className="secondary" onClick={()=>{setSoulExists(true);setSoul('# About me\n\n- Preferred language and tools:\n- Coding style:\n- How I like explanations:\n')}}><Plus size={14}/>Create file</button></div>}</>}
       {settingsTab==='Appearance'&&<><div className="setting-section"><h3>Theme</h3><p>Choose how Orion appears on this device.</p><div className="theme-options">{[['light',Sun,'Light'],['dark',Moon,'Dark'],['system',Monitor,'System']].map(([id,Icon,label])=><button key={id} className={settings.theme===id?'chosen':''} onClick={()=>setSettings({...settings,theme:id})}><Icon size={16}/>{label}{settings.theme===id&&<Check size={13}/>}</button>)}</div></div><div className="setting-section"><label>Accent color</label><div className="blue-swatch"><i/>Orion blue</div></div></>}
-      {settingsTab==='Privacy'&&<><div className="setting-section"><h3>Agent permissions</h3><p>Choose how Orion handles shell commands.</p><label>Command execution</label><select value={settings.approval||'ask'} onChange={e=>setSettings({...settings,approval:e.target.value})}><option value="ask">Ask first - run commands manually</option><option value="auto">Automatic - agent can execute commands</option></select></div><div className="setting-section"><h3>Local data</h3><p>Orion stores chats, API settings, workspaces, and SOUL.md under <code>{settings.configDir}</code>.</p><p>Workspace file tools are restricted to registered project folders.</p></div></>}
+      {settingsTab==='Privacy'&&<><div className="setting-section"><h3>Agent permissions</h3><p>Choose how Orion handles shell commands.</p><label>Command access</label><select value={settings.approval||'ask'} onChange={e=>setSettings({...settings,approval:e.target.value})}><option value="ask">Ask before every command</option><option value="full">Full access - run commands without asking</option></select><small>Agent commands always pause for your approval unless Full access is selected.</small></div><div className="setting-section"><h3>Local data</h3><p>Orion stores chats, API settings, workspaces, and SOUL.md under <code>{settings.configDir}</code>.</p><p>Workspace file tools are restricted to registered project folders.</p></div></>}
     </div></div><footer className="modal-foot"><span><Shield size={13}/>Saved on this device</span><div><button className="secondary" onClick={()=>setShowSettings(false)}>Cancel</button><button className="primary" onClick={saveSettings}><Check size={14}/>Save settings</button></div></footer></div></div>}
   </div>;
 }

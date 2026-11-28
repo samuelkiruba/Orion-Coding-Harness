@@ -19,6 +19,10 @@ The browser development workbench remains available with `npm run dev` at `http:
 
 Use **New chat** for a general conversation without local project access. Add folders under **Projects** to keep multiple workspaces available; selecting one starts a project chat with tools scoped to that folder. Saved chats appear in the sidebar and retain their project association.
 
+Project work shows a live activity log as Orion checks context, inspects files, and uses tools. The log collapses after Orion finishes and can be expanded for review; changed files are summarized below the response. Shell commands pause for an **Allow once** or **Deny** decision by default. Choose **Settings > Privacy > Full access** only when you want commands to run without individual prompts; terminal commands follow the same setting. Removing a project deletes its saved chats from Orion while keeping the project files on disk. Orion can run with no registered projects.
+
+You can drag files into Orion to add local **path references** to a prompt. Orion never uploads their contents. In agentic project chats, local workspace safety still applies, so only files inside the attached project can be read or changed by tools.
+
 ## Models and context
 
 Open **Settings > Models** to select a provider and configure its endpoint, model ID, API key, and context window. OpenRouter is the currently tested provider. OpenAI, Anthropic, DeepSeek, and Ollama integrations are available as beta and may need provider-specific troubleshooting. Orion estimates the model context size when the context window is left blank. The Details panel shows estimated token use and automatically summarizes older conversation turns when a chat approaches 82 percent of its context window. Automatic compaction sends a summarization request to the configured model.
